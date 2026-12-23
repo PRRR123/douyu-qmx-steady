@@ -1,15 +1,16 @@
 // ==UserScript==
 // @name         斗鱼全民星推荐 · 稳健领取助手
 // @namespace    https://github.com/PRRR123/douyu-qmx-steady
-// @version      1.1.0
-// @description  单标签、低频、带随机节奏与风险熔断的全民星推荐红包助手；超过3分钟的等待自动跳过，巡房优先挑选高金币奖励的短时红包；影子 DOM 隔离界面，适配 DouyuEx-RL。
+// @version      1.2.0
+// @description  单标签、低频、带随机节奏与风险熔断的全民星推荐红包助手；超过3分钟自动跳过、大额红包优先、识别每次获得的金币与星光棒并统计；影子 DOM 隔离界面，适配 DouyuEx-RL。
 // @author       PRRR123
 // @license      MIT
 // @match        https://www.douyu.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
-// @run-at       document-idle
+// @grant        unsafeWindow
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
 
@@ -18,7 +19,7 @@
 
   // ───────────────────────────── 基础配置 ─────────────────────────────
 
-  const APP = { name: '星荐助手', fullName: '全民星推荐 · 稳健助手', version: '1.1.0', prefix: '[星荐助手]' };
+  const APP = { name: '星荐助手', fullName: '全民星推荐 · 稳健助手', version: '1.2.0', prefix: '[星荐助手]' };
   const KEYS = {
     settings: 'dyqmx.steady.settings.v1',
     stats: 'dyqmx.steady.stats.v1',
@@ -163,7 +164,7 @@
   function saveSettings() { gmSet(KEYS.settings, { ...S.settings }); }
 
   function freshStats(day = beijingDateKey(), previous = null) {
-    return { day, claims: 0, attempts: 0, switches: 0, siteLimitDay: previous?.siteLimitDay || '' };
+    return { day, claims: 0, attempts: 0, switches: 0, coins: 0, starSticks: 0, siteLimitDay: previous?.siteLimitDay || '' };
   }
   function loadStats() {
     const raw = gmGet(KEYS.stats, null);
@@ -175,6 +176,8 @@
       claims: Math.max(0, Number(raw.claims) || 0),
       attempts: Math.max(0, Number(raw.attempts) || 0),
       switches: Math.max(0, Number(raw.switches) || 0),
+      coins: Math.max(0, Number(raw.coins) || 0),
+      starSticks: Math.max(0, Number(raw.starSticks) || 0),
       siteLimitDay: typeof raw.siteLimitDay === 'string' ? raw.siteLimitDay : '',
     };
   }
@@ -255,7 +258,11 @@
     readySince: 0,
     lastSig: '',
     consecutiveFailures: 0,
-    lastReward: '',
+    lastReward: null,
+    capturedAwards: null,
+    capturedAt: 0,
+    captureInstalled: false,
+    claimStartedAt: 0,
     lastActionAt: 0,
   };
   gmSet(KEYS.seen, true);
@@ -360,9 +367,175 @@
     if (!(el instanceof Element) || !isElementVisible(el)) return false;
     try { el.click(); return true; } catch { return false; }
   }
-  function summarizeReward(node) {
-    const text = normalize(node.innerText || node.textContent);
-    return text ? text.slice(0, 80) : '奖励已到账（页面未返回明细）';
+  // ───────────────────────────── 奖励明细捕获与统计 ─────────────────────────────
+
+  const PRIZE_TYPE = Object.freeze({ STARLIGHT: 2, COIN: 9 });
+  const formatAmount = (value) => Math.max(0, Number(value) || 0).toLocaleString('en-US');
+
+  function parseJsonMaybe(value) {
+    if (typeof value !== 'string') return value;
+    try { return JSON.parse(value); } catch { return null; }
+  }
+
+  function normalizePrizeEntry(item) {
+    if (!item || typeof item !== 'object') return null;
+    const rawType = item.prizeType ?? item.ptype ?? item.type;
+    const typeNumber = Number(rawType);
+    const type = rawType === undefined || rawType === null || rawType === '' || !Number.isFinite(typeNumber) ? null : typeNumber;
+    const rawNum = item.num ?? item.prizeNum ?? item.count ?? item.numValue;
+    const num = Number(String(rawNum ?? '').replace(/,/g, ''));
+    if (!Number.isFinite(num) || num < 0) return null;
+    return {
+      type,
+      num: Math.floor(num),
+      name: normalize(item.name ?? item.prizeName ?? item.displayName ?? ''),
+      img: String(item.img ?? item.icon ?? ''),
+    };
+  }
+
+  // 官方开红包成功响应：{ error: 0, data: { prizeList: [{ prizeType, num, img }] } }（data 可能是 JSON 字符串）。
+  function parseSnatchPayload(raw) {
+    let payload = parseJsonMaybe(raw);
+    if (!payload || typeof payload !== 'object') return null;
+    const errorCode = payload.error ?? payload.errno ?? payload.code;
+    if (errorCode !== undefined && errorCode !== null && Number(errorCode) !== 0) return null;
+    let data = parseJsonMaybe(payload.data);
+    if (!data || typeof data !== 'object') {
+      if (Array.isArray(payload.prizeList) || Array.isArray(payload.awardList)) data = payload; else return null;
+    }
+    const list = Array.isArray(data) ? data : (Array.isArray(data.prizeList) ? data.prizeList : (Array.isArray(data.awardList) ? data.awardList : null));
+    if (!list) return null;
+    return { awards: list.map(normalizePrizeEntry).filter(Boolean) };
+  }
+
+  function summarizeAwards(awards) {
+    const totals = { coins: 0, starSticks: 0, other: [] };
+    for (const award of Array.isArray(awards) ? awards : []) {
+      if (award.type === PRIZE_TYPE.COIN) totals.coins += award.num;
+      else if (award.type === PRIZE_TYPE.STARLIGHT) totals.starSticks += award.num;
+      else totals.other.push(award);
+    }
+    return totals;
+  }
+
+  function buildRewardRecord(awards, source) {
+    const totals = summarizeAwards(awards);
+    const parts = [];
+    if (totals.coins > 0) parts.push(`金币 +${formatAmount(totals.coins)}`);
+    if (totals.starSticks > 0) parts.push(`星光棒 +${formatAmount(totals.starSticks)}`);
+    const others = new Map();
+    for (const award of totals.other) {
+      if (!award.num) continue;
+      const label = award.name || (award.type !== null ? `其他奖励(${award.type})` : '其他奖励');
+      others.set(label, (others.get(label) || 0) + award.num);
+    }
+    for (const [label, num] of others) parts.push(`${label} +${formatAmount(num)}`);
+    const recognized = Array.isArray(awards) && awards.length > 0;
+    return {
+      coins: totals.coins,
+      starSticks: totals.starSticks,
+      others: totals.other,
+      recognized,
+      source,
+      text: parts.length ? parts.join(' · ') : (recognized ? '已领取（奖励数量为 0）' : '已领取（奖励明细未识别）'),
+    };
+  }
+
+  // SVGA 动画加载失败时官方才渲染文字回退层：第一个 --coin 是金币，超级红包的第二个是星光棒。
+  function parseAwardsFromDom(opened) {
+    const rows = [...opened.querySelectorAll('[class*="singleBagOpened--coin"]:not([class*="singleBagOpened--coinS"])')];
+    const awards = [];
+    rows.forEach((row, index) => {
+      const match = /[X×x]\s*([\d,]+)/.exec(normalize(row.textContent));
+      if (!match) return;
+      const num = Number(match[1].replace(/,/g, ''));
+      if (!Number.isFinite(num)) return;
+      awards.push({ type: index === 0 ? PRIZE_TYPE.COIN : PRIZE_TYPE.STARLIGHT, num, name: '', img: '' });
+    });
+    return awards;
+  }
+
+  function acceptSnatchPayload(raw) {
+    const parsed = parseSnatchPayload(raw);
+    if (!parsed) return;
+    R.capturedAwards = parsed.awards;
+    R.capturedAt = Date.now();
+  }
+
+  function installRewardCapture() {
+    let pageWindow;
+    try { pageWindow = typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window; } catch { pageWindow = window; }
+    if (!pageWindow) return;
+    const isSnatchRequest = (url, method) => String(method || '').toUpperCase() === 'POST' && /\/redbag\/snatch(?:\?|#|$)/.test(String(url || ''));
+    let installed = false;
+    try {
+      const proto = pageWindow.XMLHttpRequest && pageWindow.XMLHttpRequest.prototype;
+      if (proto && !proto.__dyqmxSnatchHooked) {
+        const nativeOpen = proto.open;
+        const nativeSend = proto.send;
+        proto.open = function (method, url, ...rest) {
+          try { this.__dyqmxMethod = String(method || 'GET').toUpperCase(); this.__dyqmxUrl = String(url || ''); } catch { /* ignore */ }
+          return nativeOpen.call(this, method, url, ...rest);
+        };
+        proto.send = function () {
+          try {
+            if (isSnatchRequest(this.__dyqmxUrl, this.__dyqmxMethod)) {
+              const settle = () => {
+                try {
+                  const raw = this.responseType === 'json' ? this.response : this.responseText;
+                  acceptSnatchPayload(raw);
+                } catch { /* 忽略其他响应类型 */ }
+              };
+              this.addEventListener('load', settle, { once: true });
+            }
+          } catch { /* ignore */ }
+          return nativeSend.apply(this, arguments);
+        };
+        Object.defineProperty(proto, '__dyqmxSnatchHooked', { value: true });
+        installed = true;
+      }
+    } catch { /* 其他请求方式仍可能由 fetch 捕获 */ }
+    try {
+      const nativeFetch = pageWindow.fetch;
+      if (typeof nativeFetch === 'function' && !nativeFetch.__dyqmxSnatchHooked) {
+        const boundFetch = nativeFetch.bind(pageWindow);
+        const wrappedFetch = function (input, init) {
+          let url = '', method = 'GET';
+          try {
+            url = typeof input === 'string' ? input : (input && typeof input === 'object' && 'url' in input ? String(input.url) : String(input));
+            method = String((init && init.method) || (input && typeof input === 'object' && input.method) || 'GET').toUpperCase();
+          } catch { /* ignore */ }
+          const pending = boundFetch(input, init);
+          if (isSnatchRequest(url, method) && pending && typeof pending.then === 'function') {
+            pending.then((response) => {
+              try {
+                if (response && typeof response.clone === 'function') {
+                  response.clone().text().then((text) => acceptSnatchPayload(text)).catch(() => {});
+                }
+              } catch { /* 响应已被消费时忽略 */ }
+            }).catch(() => {});
+          }
+          return pending;
+        };
+        wrappedFetch.__dyqmxSnatchHooked = true;
+        try { Object.defineProperty(pageWindow, 'fetch', { value: wrappedFetch, writable: true, configurable: true }); } catch { pageWindow.fetch = wrappedFetch; }
+        installed = true;
+      }
+    } catch { /* XHR 捕获与 DOM 回退仍然可用 */ }
+    R.captureInstalled = installed;
+  }
+
+  async function resolveRewardAfterSuccess(opened) {
+    if (!Array.isArray(R.capturedAwards) && R.captureInstalled) {
+      // 官方先拿到接口结果再渲染成功态；克隆响应/load 回调可能晚一个微任务或事件循环。
+      const until = Date.now() + 450;
+      while (!Array.isArray(R.capturedAwards) && Date.now() < until) await nativeDelay(35);
+    }
+    const captured = Array.isArray(R.capturedAwards) ? R.capturedAwards : null;
+    if (captured && captured.length) return buildRewardRecord(captured, 'network');
+    const domAwards = parseAwardsFromDom(opened);
+    if (domAwards.length) return buildRewardRecord(domAwards, 'dom');
+    return buildRewardRecord([], 'none');
   }
 
   async function closePopup(popup) {
@@ -390,6 +563,9 @@
   async function performClaim(widget, signal) {
     if (R.claiming) return { kind: 'busy' };
     R.claiming = true;
+    R.capturedAwards = null;
+    R.capturedAt = 0;
+    R.claimStartedAt = Date.now();
     let popupToClose = null;
     try {
       S.stats.attempts++;
@@ -437,7 +613,7 @@
 
         const opened = pickVisible(SEL.opened, popup, popup);
         if (opened) {
-          const reward = summarizeReward(opened);
+          const reward = await resolveRewardAfterSuccess(opened);
           R.lastReward = reward;
           return { kind: 'success', reward };
         }
@@ -490,11 +666,20 @@
     R.cooldownUntil = 0;
     switch (result.kind) {
       case 'success': {
+        const reward = result.reward && typeof result.reward === 'object' ? result.reward : buildRewardRecord([], 'none');
         S.stats.claims++;
+        if (reward.recognized) {
+          S.stats.coins = Math.max(0, Number(S.stats.coins) || 0) + reward.coins;
+          S.stats.starSticks = Math.max(0, Number(S.stats.starSticks) || 0) + reward.starSticks;
+        }
         saveStats();
         R.consecutiveFailures = 0;
         R.cooldownUntil = Date.now() + randInt(S.settings.afterClaimRestMinMs, S.settings.afterClaimRestMaxMs);
-        log(`领取成功：${result.reward}。进入随机休息，今日 ${S.stats.claims}/${S.settings.dailyClaimCap} 次。`, 'success');
+        if (reward.recognized) {
+          log(`领取成功：${reward.text}。今日累计 金币 ${formatAmount(S.stats.coins)}、星光棒 ${formatAmount(S.stats.starSticks)}；成功 ${S.stats.claims}/${S.settings.dailyClaimCap} 次。`, 'success');
+        } else {
+          log(`领取成功，但未能识别本次奖励明细（${reward.source === 'none' ? '接口与页面均未取到数量' : '数量为空'}）；今日累计保持 金币 ${formatAmount(S.stats.coins)}、星光棒 ${formatAmount(S.stats.starSticks)}。`, 'warn');
+        }
         break;
       }
       case 'exhausted': {
@@ -997,6 +1182,11 @@
     .stat { padding: 9px 6px 8px; border-radius: 11px; background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.055); text-align: center; }
     .stat span { display: block; font-size: 10px; color: #8491a7; letter-spacing: .04em; }
     .stat b { display: block; margin-top: 4px; font-size: 16px; font-weight: 680; font-variant-numeric: tabular-nums; color: #f1f5fb; }
+    .stat.gold b { color: #ffd27f; }
+    .stat.star b { color: #ffa3cf; }
+    .stats.secondary { grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 6px; }
+    .stats.secondary .stat { display: flex; align-items: center; justify-content: space-between; padding: 7px 11px; border-radius: 9px; }
+    .stats.secondary .stat b { margin-top: 0; font-size: 12.5px; font-weight: 620; color: #cdd6e4; }
 
     .actions { display: flex; gap: 8px; margin-top: 10px; }
     .btn { appearance: none; border: 0; cursor: pointer; border-radius: 11px; padding: 10px 12px; font-size: 12.5px; font-weight: 650; transition: transform .15s ease, filter .15s ease, background .15s ease; }
@@ -1061,12 +1251,16 @@
           </div>
           <div class="stats">
             <div class="stat"><span>今日成功</span><b id="statClaims">0</b></div>
+            <div class="stat gold"><span>今日金币</span><b id="statCoins">0</b></div>
+            <div class="stat star"><span>今日星光棒</span><b id="statStars">0</b></div>
+          </div>
+          <div class="stats secondary">
             <div class="stat"><span>今日尝试</span><b id="statAttempts">0</b></div>
             <div class="stat"><span>今日换房</span><b id="statSwitches">0</b></div>
           </div>
           <div class="actions">
             <button class="btn primary" id="toggle" type="button">开启守候</button>
-            <button class="btn ghost" id="resetToday" type="button" title="只重置本地今日成功/尝试/换房计数，不清除站点上限记录与风控冷却">重置统计</button>
+            <button class="btn ghost" id="resetToday" type="button" title="只重置本地今日成功/金币/星光棒/尝试/换房计数，不清除站点上限记录与风控冷却">重置统计</button>
           </div>
           <details class="more" id="more">
             <summary>节奏与保护设置</summary>
@@ -1177,9 +1371,11 @@
     els.orb.title = `${APP.name}：${cfg.title}${big ? ' · ' + big : ''}（点击${R.uiOpen ? '收起' : '展开'}）`;
 
     els.rewardRow.hidden = !R.lastReward;
-    if (R.lastReward) els.rewardText.textContent = R.lastReward;
+    if (R.lastReward) els.rewardText.textContent = typeof R.lastReward === 'string' ? R.lastReward : R.lastReward.text;
 
     els.statClaims.textContent = String(S.stats.claims);
+    els.statCoins.textContent = formatAmount(S.stats.coins);
+    els.statStars.textContent = formatAmount(S.stats.starSticks);
     els.statAttempts.textContent = String(S.stats.attempts);
     els.statSwitches.textContent = `${S.stats.switches}/${S.settings.maxRoomSwitches}`;
 
@@ -1201,7 +1397,8 @@
       dock: shadow.getElementById('dock'), panel: shadow.getElementById('panel'), orb: shadow.getElementById('orb'),
       orbStatus: shadow.getElementById('orbStatus'), phaseTitle: shadow.getElementById('phaseTitle'), detail: shadow.getElementById('detail'),
       countdown: shadow.getElementById('countdown'), rewardRow: shadow.getElementById('rewardRow'), rewardText: shadow.getElementById('rewardText'),
-      statClaims: shadow.getElementById('statClaims'), statAttempts: shadow.getElementById('statAttempts'), statSwitches: shadow.getElementById('statSwitches'),
+      statClaims: shadow.getElementById('statClaims'), statCoins: shadow.getElementById('statCoins'), statStars: shadow.getElementById('statStars'),
+      statAttempts: shadow.getElementById('statAttempts'), statSwitches: shadow.getElementById('statSwitches'),
       toggle: shadow.getElementById('toggle'), resetToday: shadow.getElementById('resetToday'),
       more: shadow.getElementById('more'), optTour: shadow.getElementById('optTour'), optBigReward: shadow.getElementById('optBigReward'),
       optHidden: shadow.getElementById('optHidden'), optQuiet: shadow.getElementById('optQuiet'), optWait: shadow.getElementById('optWait'),
@@ -1219,7 +1416,7 @@
       S.stats.siteLimitDay = siteLimitDay;
       saveStats();
       R.consecutiveFailures = 0;
-      log('已重置本地今日成功/尝试/换房计数（站点上限记录与风控冷却不受影响）。', 'info');
+      log('已重置本地今日成功/尝试/换房及金币、星光棒累计（站点上限记录与风控冷却不受影响）。', 'info');
       render();
     });
     els.optTour.addEventListener('change', () => {
@@ -1259,6 +1456,7 @@
   function boot() {
     const roomId = getRoomId();
     if (!roomId) return;
+    installRewardCapture();
     if (!setupUi()) return;
     render();
     if (typeof GM_registerMenuCommand === 'function') {
@@ -1281,6 +1479,8 @@
     }
   }
 
+  // document-start 先挂钩，尽量早于活动脚本缓存 fetch/XHR；boot 时再补挂一次防止页面重建引用。
+  installRewardCapture();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
   else boot();
 })();
